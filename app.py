@@ -1,18 +1,43 @@
+import html
 import os
 import secrets
 import smtplib
 from calendar import monthrange
-from email.mime.text import MIMEText
+from datetime import UTC, date, datetime, timedelta
 from email.mime.multipart import MIMEMultipart
-from datetime import date, datetime, timedelta
+from email.mime.text import MIMEText
 from functools import wraps
 from pathlib import Path
-from dotenv import load_dotenv
-from flask import Flask, render_template, redirect, url_for, request, flash, jsonify, session, abort
-from flask_sqlalchemy import SQLAlchemy
-from flask_login import LoginManager, UserMixin, login_user, login_required, logout_user, current_user
-from werkzeug.security import generate_password_hash, check_password_hash
+
 import click
+from dotenv import load_dotenv
+from flask import (
+    Flask,
+    abort,
+    flash,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from flask_login import (
+    LoginManager,
+    UserMixin,
+    current_user,
+    login_required,
+    login_user,
+    logout_user,
+)
+from flask_sqlalchemy import SQLAlchemy
+from werkzeug.security import check_password_hash, generate_password_hash
+
+
+def utc_now():
+    # SQLite stores our UTC timestamps without timezone information.
+    return datetime.now(UTC).replace(tzinfo=None)
+
 
 load_dotenv(Path(__file__).with_name('.env'))
 
@@ -58,7 +83,7 @@ def validate_csrf():
 class User(UserMixin, db.Model):
     id = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(50), unique=True, nullable=False)
-    password = db.Column(db.String(100), nullable=False)
+    password = db.Column(db.String(255), nullable=False)
     email = db.Column(db.String(120), nullable=True)
     birth_date = db.Column(db.Date, nullable=True)
     gender = db.Column(db.String(1), nullable=True)  # 'M' or 'F'
@@ -88,7 +113,7 @@ class UserSession(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     session_token = db.Column(db.String(64), nullable=False, index=True)
-    login_time = db.Column(db.DateTime, default=datetime.utcnow)
+    login_time = db.Column(db.DateTime, default=utc_now)
     logout_time = db.Column(db.DateTime, nullable=True)
     ip_address = db.Column(db.String(45), nullable=True)
     user_agent = db.Column(db.String(255), nullable=True)
@@ -97,7 +122,7 @@ class UserSession(db.Model):
 
     @property
     def duration_minutes(self):
-        end = self.logout_time or datetime.utcnow()
+        end = self.logout_time or utc_now()
         return int((end - self.login_time).total_seconds() / 60)
 
     @property
@@ -111,13 +136,13 @@ class PageView(db.Model):
     session_id = db.Column(db.Integer, db.ForeignKey('user_session.id'), nullable=False)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     page = db.Column(db.String(200), nullable=False)
-    visited_at = db.Column(db.DateTime, default=datetime.utcnow)
+    visited_at = db.Column(db.DateTime, default=utc_now)
     method = db.Column(db.String(10), default='GET')
 
 
 @login_manager.user_loader
 def load_user(user_id):
-    return User.query.get(int(user_id))
+    return db.session.get(User, int(user_id))
 
 
 def admin_required(f):
@@ -165,7 +190,7 @@ def _end_user_session():
     if token:
         us = UserSession.query.filter_by(session_token=token, logout_time=None).first()
         if us:
-            us.logout_time = datetime.utcnow()
+            us.logout_time = utc_now()
             db.session.commit()
     session.pop('session_token', None)
 
@@ -191,7 +216,6 @@ def _log_action():
 
 # --- ПЕРЕХВАТЧИК ЗАПРОСОВ (автоматически логируем страницы) ---
 
-TRACKED_PAGES = {'/', '/login', '/register', '/profile', '/send_notification'}
 
 @app.after_request
 def track_page(response):
@@ -199,9 +223,8 @@ def track_page(response):
     if request.method == 'GET' and response.status_code == 200:
         path = request.path
         # Исключаем статику и AJAX-поиск
-        if not path.startswith('/static') and path != '/search_meds':
-            if current_user.is_authenticated:
-                _log_page_view(path)
+        if not path.startswith('/static') and path != '/search_meds' and current_user.is_authenticated:
+            _log_page_view(path)
     return response
 
 
@@ -259,17 +282,17 @@ def send_expiry_email(user, expiring_meds):
         msg['To'] = user.email
 
         rows = ''.join(
-            f'<tr><td style="padding:8px;border-bottom:1px solid #eee"><b>{m.name}</b></td>'
+            f'<tr><td style="padding:8px;border-bottom:1px solid #eee"><b>{html.escape(m.name)}</b></td>'
             f'<td style="padding:8px;border-bottom:1px solid #eee;color:{"#dc3545" if get_expiry_status(m.expiry_date)=="expired" else "#fd7e14"}">'
             f'{"⚠️ ПРОСРОЧЕНО" if get_expiry_status(m.expiry_date)=="expired" else m.expiry_date}'
             f'</td></tr>'
             for m in expiring_meds
         )
 
-        html = f"""
+        body = f"""
         <div style="font-family:sans-serif;max-width:500px;margin:0 auto">
           <h2 style="color:#0d6efd">💊 Домашняя Аптечка</h2>
-          <p>Здравствуйте, <b>{user.username}</b>!</p>
+          <p>Здравствуйте, <b>{html.escape(user.username)}</b>!</p>
           <p>Следующие лекарства требуют вашего внимания:</p>
           <table style="width:100%;border-collapse:collapse">
             <thead><tr style="background:#f8f9fa">
@@ -284,7 +307,7 @@ def send_expiry_email(user, expiring_meds):
         </div>
         """
 
-        msg.attach(MIMEText(html, 'html'))
+        msg.attach(MIMEText(body, 'html'))
 
         with smtplib.SMTP(app.config['MAIL_SERVER'], app.config['MAIL_PORT']) as server:
             server.starttls()
@@ -292,7 +315,7 @@ def send_expiry_email(user, expiring_meds):
             server.sendmail(app.config['MAIL_FROM'], user.email, msg.as_string())
 
         return True
-    except Exception as e:
+    except (OSError, ValueError, smtplib.SMTPException) as e:
         print(f"Ошибка отправки email: {e}")
         return False
 
@@ -338,11 +361,19 @@ def register():
             birth_date = datetime.strptime(birth_date_str, '%Y-%m-%d').date() if birth_date_str else None
         except ValueError:
             birth_date = None
-        gender = request.form.get('gender', '').strip() or None
+        gender = request.form.get('gender') or None
+
+        password = request.form.get('password', '')
+        if len(password) < 6:
+            flash('Пароль должен содержать минимум 6 символов.')
+            return redirect(url_for('register'))
+        if gender not in (None, 'M', 'F'):
+            flash('Недопустимое значение пола.')
+            return redirect(url_for('register'))
 
         new_user = User(
             username=username,
-            password=generate_password_hash(request.form['password']),
+            password=generate_password_hash(password),
             email=request.form.get('email', '').strip() or None,
             birth_date=birth_date,
             gender=gender,
@@ -377,7 +408,7 @@ def add_med():
 @app.post('/delete/<int:id>')
 @login_required
 def delete_med(id):
-    med = Medication.query.get(id)
+    med = db.session.get(Medication, id)
     if med and med.owner == current_user:
         db.session.delete(med)
         db.session.commit()
@@ -454,7 +485,7 @@ def analytics():
                      .all())
 
     # --- Статистика по дням (последние 30 дней) ---
-    thirty_days_ago = datetime.utcnow() - timedelta(days=30)
+    thirty_days_ago = utc_now() - timedelta(days=30)
     daily_raw = (db.session.query(
                      db.func.date(UserSession.login_time).label('day'),
                      db.func.count(UserSession.id).label('visits')
@@ -517,7 +548,7 @@ def admin_analytics():
     age_min = request.args.get('age_min', type=int)
     age_max = request.args.get('age_max', type=int)
 
-    since = datetime.utcnow() - timedelta(days=period_days)
+    since = utc_now() - timedelta(days=period_days)
     today = date.today()
     for field, value in (('age_min', age_min), ('age_max', age_max)):
         if request.args.get(field) and (value is None or not 1 <= value <= 100):
@@ -628,19 +659,30 @@ def admin_analytics():
     for u in aq.all():
         age = age_on(u.birth_date, today)
         ages_all.append(age)
-        if   20 <= age <= 24: age_buckets['20–24'] += 1
-        elif 25 <= age <= 29: age_buckets['25–29'] += 1
-        elif 30 <= age <= 34: age_buckets['30–34'] += 1
-        elif 35 <= age <= 39: age_buckets['35–39'] += 1
-        elif 40 <= age <= 44: age_buckets['40–44'] += 1
-        elif 45 <= age <= 50: age_buckets['45–50'] += 1
-        else:                 age_buckets['другой'] += 1
+        if   20 <= age <= 24:
+            age_buckets['20–24'] += 1
+        elif 25 <= age <= 29:
+            age_buckets['25–29'] += 1
+        elif 30 <= age <= 34:
+            age_buckets['30–34'] += 1
+        elif 35 <= age <= 39:
+            age_buckets['35–39'] += 1
+        elif 40 <= age <= 44:
+            age_buckets['40–44'] += 1
+        elif 45 <= age <= 50:
+            age_buckets['45–50'] += 1
+        else:
+            age_buckets['другой'] += 1
     avg_age = round(sum(ages_all) / len(ages_all), 1) if ages_all else None
 
     # Реестр пользователей (все зарегистрированные, с демо-фильтром)
     reg_q = User.query.filter(*age_conditions)
     if selected_gender:
         reg_q = reg_q.filter(User.gender == selected_gender)
+    meds_counts = dict(
+        db.session.query(Medication.user_id, db.func.count(Medication.id))
+        .group_by(Medication.user_id).all()
+    )
     user_registry = []
     for u in reg_q.order_by(User.username).all():
         user_registry.append({
@@ -651,7 +693,7 @@ def admin_analytics():
             'birth_date': str(u.birth_date) if u.birth_date else None,
             'email':      u.email,
             'is_admin':   u.is_admin,
-            'meds_count': Medication.query.filter_by(user_id=u.id).count(),
+            'meds_count': meds_counts.get(u.id, 0),
         })
 
     return render_template('admin_analytics.html',
@@ -699,7 +741,7 @@ def init_db():
         db.create_all()
 
         # Миграция: добавить столбец is_admin если его нет (для старых БД)
-        from sqlalchemy import text, inspect
+        from sqlalchemy import inspect, text
         inspector = inspect(db.engine)
         columns = [c['name'] for c in inspector.get_columns('user')]
         if 'is_admin' not in columns:
@@ -750,4 +792,4 @@ def grant_admin(username):
 
 if __name__ == '__main__':
     init_db()
-    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
+    app.run(host='0.0.0.0', port=int(os.environ.get('PORT', '5000')))
