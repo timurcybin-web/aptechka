@@ -10,6 +10,7 @@
         .main-container { max-width: 960px; margin: 40px auto; background: white; padding: 30px; border-radius: 12px; box-shadow: 0 10px 25px rgba(0,0,0,0.05); }
         .add-card { border-left: 5px solid #0d6efd; background: #f8f9fa; padding: 15px; border-radius: 8px; margin-bottom: 20px; }
         .description-text { font-size: 0.9rem; color: #6c757d; font-style: italic; }
+        .kit-name { overflow-wrap: anywhere; white-space: normal; }
 
         tr.status-expired { background-color: #fff5f5; }
         tr.status-expired td { border-left: 3px solid #dc3545; }
@@ -29,11 +30,11 @@
 
 <div class="container main-container">
 
-    <div class="d-flex justify-content-between align-items-center mb-4">
+    <div class="d-flex flex-wrap gap-2 justify-content-between align-items-center mb-4">
         <h2 class="text-primary mb-0">💊 Домашняя Аптечка</h2>
         <div class="text-end">
             <small class="text-muted d-block">Пользователь: <b>{{ current_user.username }}</b></small>
-            <div class="mt-1 d-flex gap-1 justify-content-end">
+            <div class="mt-1 d-flex flex-wrap gap-1 justify-content-end">
                 <a href="{{ url_for('profile') }}" class="btn btn-sm btn-outline-secondary">⚙️ Профиль</a>
                 <a href="{{ url_for('analytics') }}" class="btn btn-sm btn-outline-info">📊 Аналитика</a>
                 {% if current_user.is_admin %}
@@ -57,6 +58,62 @@
         {% endfor %}
       {% endif %}
     {% endwith %}
+
+    <div class="mb-4">
+        <nav class="nav nav-pills align-items-center gap-2" aria-label="Аптечки">
+            <a class="nav-link{% if not selected_kit %} active{% endif %}" href="{{ url_for('index') }}"
+               {% if not selected_kit %}aria-current="page"{% endif %}>Все аптечки
+                <span class="badge rounded-pill bg-light text-dark">{{ kit_counts.values() | sum }}</span>
+            </a>
+            {% for kit in kits %}
+            <a class="nav-link kit-name{% if kit == selected_kit %} active{% endif %}"
+               href="{{ url_for('index', kit_id=kit.id) }}" {% if kit == selected_kit %}aria-current="page"{% endif %}>
+                {{ kit.name }} <span class="badge rounded-pill bg-light text-dark">{{ kit_counts.get(kit.id, 0) }}</span>
+            </a>
+            {% endfor %}
+            <button type="button" class="btn btn-sm btn-outline-primary" data-bs-toggle="modal"
+                    data-bs-target="#newKit">+ Новая аптечка</button>
+        </nav>
+        {% if selected_kit %}
+        <div class="d-flex gap-2 mt-2">
+            <button type="button" class="btn btn-sm btn-outline-secondary" data-bs-toggle="modal"
+                    data-bs-target="#renameKit">Переименовать</button>
+            <form method="POST" action="{{ url_for('delete_kit', kit_id=selected_kit.id) }}"
+                  onsubmit="return confirm('Удалить эту аптечку и все её препараты? Отменить удаление нельзя.')">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <button class="btn btn-sm btn-outline-danger">Удалить</button>
+            </form>
+        </div>
+        {% endif %}
+    </div>
+
+    {% macro kit_modal(modal_id, title, action, submit_label, name='') %}
+    <div class="modal fade" id="{{ modal_id }}" tabindex="-1" aria-labelledby="{{ modal_id }}Title" aria-hidden="true">
+        <div class="modal-dialog modal-dialog-centered">
+            <form class="modal-content" method="POST" action="{{ action }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                <div class="modal-header">
+                    <h5 class="modal-title" id="{{ modal_id }}Title">{{ title }}</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Закрыть"></button>
+                </div>
+                <div class="modal-body">
+                    <label class="form-label" for="{{ modal_id }}Name">Название аптечки</label>
+                    <input class="form-control" id="{{ modal_id }}Name" name="name" value="{{ name }}"
+                           maxlength="80" required>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-outline-secondary" data-bs-dismiss="modal">Отмена</button>
+                    <button class="btn btn-primary">{{ submit_label }}</button>
+                </div>
+            </form>
+        </div>
+    </div>
+    {% endmacro %}
+    {{ kit_modal('newKit', 'Новая аптечка', url_for('add_kit'), 'Создать') }}
+    {% if selected_kit %}
+        {{ kit_modal('renameKit', 'Переименовать аптечку', url_for('rename_kit', kit_id=selected_kit.id),
+                     'Сохранить', selected_kit.name) }}
+    {% endif %}
 
     <!-- Счётчики -->
     <div class="row g-3 mb-4">
@@ -86,7 +143,7 @@
         <span>⚠️ Есть лекарства, требующие внимания</span>
         <form method="POST" action="{{ url_for('send_notification') }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <button class="btn btn-sm btn-warning">📧 Отправить напоминание на email</button>
+            <button class="btn btn-sm btn-warning">📧 Отправить напоминание по всем аптечкам</button>
         </form>
     </div>
     {% endif %}
@@ -96,14 +153,22 @@
         <h5 class="mb-3">Добавить лекарство</h5>
         <form action="{{ url_for('add_med') }}" method="POST" class="row g-3">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <div class="col-md-6">
+            <div class="col-md-4">
                 <label class="form-label small">Название препарата</label>
                 <input type="text" name="name" id="med-input" class="form-control"
                        placeholder="Начните вводить..." list="med-suggestions" required autocomplete="off">
                 <datalist id="med-suggestions"></datalist>
                 <div id="temp-desc" class="form-text text-primary" style="display:none;"></div>
             </div>
-            <div class="col-md-4">
+            <div class="col-md-3">
+                <label class="form-label small" for="med-kit">Аптечка</label>
+                <select name="kit_id" id="med-kit" class="form-select" required>
+                    {% for kit in kits %}
+                    <option value="{{ kit.id }}"{% if kit == selected_kit %} selected{% endif %}>{{ kit.name }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-md-3">
                 <label class="form-label small">Срок годности</label>
                 <input type="date" name="expiry" class="form-control" required>
             </div>
@@ -130,6 +195,9 @@
                 <tr class="status-{{ status }}">
                     <td>
                         <strong>{{ med.name }}</strong>
+                        {% if not selected_kit and med.kit %}
+                            <span class="badge bg-secondary kit-name ms-1">{{ med.kit.name }}</span>
+                        {% endif %}
                         {% if status == 'expired' %}
                             <span class="badge bg-danger ms-1">Просрочено</span>
                         {% elif status == 'warning' %}
@@ -143,6 +211,7 @@
                     <td class="text-center">
                         <form method="POST" action="{{ url_for('delete_med', id=med.id) }}">
                             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <input type="hidden" name="kit_id" value="{{ selected_kit.id if selected_kit else 'all' }}">
                             <button class="btn btn-sm btn-link text-danger" aria-label="Удалить {{ med.name }}">❌</button>
                         </form>
                     </td>
