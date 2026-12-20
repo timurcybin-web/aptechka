@@ -56,6 +56,7 @@ app.config['MAIL_PASSWORD'] = os.environ.get('MAIL_PASSWORD', '')
 app.config['MAIL_FROM'] = os.environ.get('MAIL_FROM', '')
 
 EXPIRY_WARNING_DAYS = 30  # За сколько дней предупреждать
+DEFAULT_KIT = 'Основная'
 
 db = SQLAlchemy(app)
 login_manager = LoginManager(app)
@@ -89,7 +90,17 @@ class User(UserMixin, db.Model):
     gender = db.Column(db.String(1), nullable=True)  # 'M' or 'F'
     is_admin = db.Column(db.Boolean, default=False, nullable=False)
     meds = db.relationship('Medication', backref='owner', lazy=True)
+    kits = db.relationship('MedicineKit', backref='owner', order_by='MedicineKit.id')
     sessions = db.relationship('UserSession', backref='user', lazy=True)
+
+
+class MedicineKit(db.Model):
+    __table_args__ = (db.UniqueConstraint('user_id', 'name'),)
+
+    id = db.Column(db.Integer, primary_key=True)
+    name = db.Column(db.String(80), nullable=False)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    meds = db.relationship('Medication', backref='kit', cascade='all, delete-orphan')
 
 
 class Medication(db.Model):
@@ -99,6 +110,7 @@ class Medication(db.Model):
     description = db.Column(db.Text)
     expiry_date = db.Column(db.String(10), nullable=False)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    kit_id = db.Column(db.Integer, db.ForeignKey('medicine_kit.id'), nullable=True)
 
 
 class Directory(db.Model):
@@ -283,6 +295,7 @@ def send_expiry_email(user, expiring_meds):
 
         rows = ''.join(
             f'<tr><td style="padding:8px;border-bottom:1px solid #eee"><b>{html.escape(m.name)}</b></td>'
+            f'<td style="padding:8px;border-bottom:1px solid #eee">{html.escape(m.kit.name) if m.kit else "—"}</td>'
             f'<td style="padding:8px;border-bottom:1px solid #eee;color:{"#dc3545" if get_expiry_status(m.expiry_date)=="expired" else "#fd7e14"}">'
             f'{"⚠️ ПРОСРОЧЕНО" if get_expiry_status(m.expiry_date)=="expired" else m.expiry_date}'
             f'</td></tr>'
@@ -297,6 +310,7 @@ def send_expiry_email(user, expiring_meds):
           <table style="width:100%;border-collapse:collapse">
             <thead><tr style="background:#f8f9fa">
               <th style="padding:8px;text-align:left">Препарат</th>
+              <th style="padding:8px;text-align:left">Аптечка</th>
               <th style="padding:8px;text-align:left">Срок годности</th>
             </tr></thead>
             <tbody>{rows}</tbody>
@@ -322,13 +336,46 @@ def send_expiry_email(user, expiring_meds):
 
 # --- МАРШРУТЫ ---
 
+def owned_kit(kit_id):
+    return next((kit for kit in current_user.kits if str(kit.id) == str(kit_id)), None)
+
+
+def kit_name_from_form(exclude=None):
+    name = request.form.get('name', '').strip()
+    if not 1 <= len(name) <= 80:
+        flash('Введите название аптечки длиной от 1 до 80 символов.', 'warning')
+    elif any(k != exclude and k.name.casefold() == name.casefold() for k in current_user.kits):
+        flash('Аптечка с таким названием уже существует.', 'warning')
+    else:
+        return name
+    return None
+
+
 @app.route('/')
 @login_required
 def index():
-    meds = sorted(current_user.meds, key=lambda m: m.expiry_date)
+    if not current_user.kits:
+        current_user.kits.append(MedicineKit(name=DEFAULT_KIT))
+        db.session.commit()
+
+    kit_id = request.args.get('kit_id', 'all')
+    selected_kit = None
+    query = Medication.query.filter_by(user_id=current_user.id)
+    counts = dict(query.with_entities(Medication.kit_id, db.func.count(Medication.id))
+                  .group_by(Medication.kit_id).all())
+    if kit_id != 'all':
+        selected_kit = owned_kit(kit_id)
+        if not selected_kit:
+            return redirect(url_for('index'))
+        query = query.filter_by(kit_id=selected_kit.id)
+
+    meds = query.order_by(Medication.expiry_date).all()
     stats = get_med_stats(meds)
     meds_with_status = [(med, get_expiry_status(med.expiry_date)) for med in meds]
     return render_template('index.html',
+                           kits=current_user.kits,
+                           selected_kit=selected_kit,
+                           kit_counts=counts,
                            meds_with_status=meds_with_status,
                            stats=stats,
                            warning_days=EXPIRY_WARNING_DAYS)
@@ -377,6 +424,7 @@ def register():
             email=request.form.get('email', '').strip() or None,
             birth_date=birth_date,
             gender=gender,
+            kits=[MedicineKit(name=DEFAULT_KIT)],
         )
         db.session.add(new_user)
         db.session.commit()
@@ -384,36 +432,88 @@ def register():
     return render_template('register.html')
 
 
+@app.post('/kits/add')
+@login_required
+def add_kit():
+    name = kit_name_from_form()
+    if not name:
+        return redirect(url_for('index'))
+    kit = MedicineKit(name=name, user_id=current_user.id)
+    db.session.add(kit)
+    db.session.commit()
+    _log_action()
+    return redirect(url_for('index', kit_id=kit.id))
+
+
+@app.post('/kits/rename/<int:kit_id>')
+@login_required
+def rename_kit(kit_id):
+    kit = owned_kit(kit_id)
+    if not kit:
+        return redirect(url_for('index'))
+    name = kit_name_from_form(exclude=kit)
+    if name and name != kit.name:
+        kit.name = name
+        db.session.commit()
+        _log_action()
+    return redirect(url_for('index', kit_id=kit_id))
+
+
+@app.post('/kits/delete/<int:kit_id>')
+@login_required
+def delete_kit(kit_id):
+    kit = owned_kit(kit_id)
+    if not kit:
+        return redirect(url_for('index'))
+    if len(current_user.kits) == 1:
+        flash('Нельзя удалить последнюю аптечку.', 'warning')
+        return redirect(url_for('index', kit_id=kit_id))
+    db.session.delete(kit)
+    db.session.commit()
+    _log_action()
+    return redirect(url_for('index'))
+
+
 @app.route('/add', methods=['POST'])
 @login_required
 def add_med():
+    if 'kit_id' in request.form:
+        kit = owned_kit(request.form['kit_id'])
+    else:
+        # Старые формы без выбора аптечки.
+        kit = current_user.kits[0] if current_user.kits else None
+    if not kit:
+        return redirect(url_for('index'))
+    target = url_for('index', kit_id=kit.id)
     name = request.form.get('name')
     expiry = request.form.get('expiry')
     if not expiry or get_expiry_status(expiry) == 'invalid':
         flash('Укажите корректный срок годности.', 'warning')
-        return redirect(url_for('index'))
+        return redirect(target)
     expiry = datetime.strptime(expiry, '%Y-%m-%d').date().isoformat()
 
     dir_entry = Directory.query.filter_by(name=name).first()
     desc = dir_entry.description if dir_entry else "Описание не найдено в справочнике"
 
     if name and expiry:
-        new_med = Medication(name=name, expiry_date=expiry, description=desc, owner=current_user)
+        new_med = Medication(name=name, expiry_date=expiry, description=desc, owner=current_user, kit=kit)
         db.session.add(new_med)
         db.session.commit()
         _log_action()
-    return redirect(url_for('index'))
+    return redirect(target)
 
 
 @app.post('/delete/<int:id>')
 @login_required
 def delete_med(id):
+    kit = owned_kit(request.form.get('kit_id', request.args.get('kit_id')))
+    target = url_for('index', kit_id=kit.id if kit else None)
     med = db.session.get(Medication, id)
     if med and med.owner == current_user:
         db.session.delete(med)
         db.session.commit()
         _log_action()
-    return redirect(url_for('index'))
+    return redirect(target)
 
 
 @app.route('/search_meds')
@@ -429,7 +529,7 @@ def search_meds():
 @app.post('/send_notification')
 @login_required
 def send_notification():
-    meds = current_user.meds
+    meds = Medication.query.filter_by(user_id=current_user.id).options(db.joinedload(Medication.kit)).all()
     problem_meds = [m for m in meds if get_expiry_status(m.expiry_date) in ('expired', 'warning')]
 
     if not problem_meds:
@@ -760,8 +860,26 @@ def init_db():
                 conn.commit()
             print("Миграция: добавлен столбец gender.")
 
-        # Миграция: создать таблицы user_session и page_view если их нет
-        # (они создаются через db.create_all() выше, но на всякий случай)
+        with db.engine.begin() as conn:
+            if 'kit_id' not in {c['name'] for c in inspector.get_columns('medication')}:
+                conn.execute(text('ALTER TABLE medication ADD COLUMN kit_id INTEGER REFERENCES medicine_kit(id)'))
+
+            # Не восстанавливаем переименованную «Основную», если все лекарства уже распределены.
+            conn.execute(text("""
+                INSERT INTO medicine_kit (user_id, name)
+                SELECT id, :name FROM user
+                WHERE NOT EXISTS (SELECT 1 FROM medicine_kit WHERE user_id = user.id)
+                UNION
+                SELECT user_id, :name FROM medication WHERE kit_id IS NULL
+                EXCEPT
+                SELECT user_id, name FROM medicine_kit
+            """), {'name': DEFAULT_KIT})
+            conn.execute(text("""
+                UPDATE medication SET kit_id = (
+                    SELECT id FROM medicine_kit
+                    WHERE user_id = medication.user_id AND name = :name
+                ) WHERE kit_id IS NULL
+            """), {'name': DEFAULT_KIT})
 
         if not Directory.query.first():
             test_data = [
