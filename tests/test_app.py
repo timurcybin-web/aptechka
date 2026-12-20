@@ -2,6 +2,7 @@ import html
 import re
 import shutil
 import sys
+from datetime import date
 from email import message_from_string, policy
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
@@ -122,11 +123,164 @@ def test_admin_periods(client, site):
 
 def test_email_escaping(site):
     user = site.User(username="<i>A&B</i>", email="a@example.org")
-    med = site.Medication(name="<b>Test</b>", expiry_date="2000-01-01")
+    kit = site.MedicineKit(name="<em>Дом & дача</em>")
+    med = site.Medication(name="<b>Test</b>", expiry_date="2000-01-01", kit=kit)
     with patch("smtplib.SMTP") as smtp:
         assert site.send_expiry_email(user, [med])
         raw = smtp.return_value.__enter__.return_value.sendmail.call_args.args[2]
     body = message_from_string(raw, policy=policy.default).get_body().get_content()
-    for value in (user.username, med.name):
+    assert ">Аптечка</th>" in body
+    for value in (user.username, med.name, kit.name):
         assert html.escape(value) in body
         assert value not in body
+
+
+def create_kit(client, name="Дача"):
+    response = post(client, "/kits/add", name=name)
+    assert response.status_code == 302
+    return int(parse_qs(urlsplit(response.location).query)["kit_id"][0])
+
+
+def test_default_kit(client, site):
+    assert register(client).location == "/login"
+    with site.app.app_context():
+        kit = site.MedicineKit.query.one()
+        assert kit.name == "Основная"
+        assert kit.owner.username == "alice"
+        site.db.session.delete(kit)
+        site.db.session.commit()
+    post(client, "/login", username="alice", password="123456")
+    assert "Основная" in client.get("/").text
+
+
+def test_kit_lifecycle(client, site):
+    login(client)
+    with site.app.app_context():
+        first = site.MedicineKit.query.one().id
+    kit_id = create_kit(client, " Дача ")
+    target = f"/?kit_id={kit_id}"
+    assert "Дача" in client.get(target).text
+    for invalid in ("  ", "основная", "x" * 81):
+        assert post(client, "/kits/add", name=invalid).location == "/"
+        post(client, f"/kits/rename/{kit_id}", name=invalid)
+    with site.app.app_context():
+        assert site.MedicineKit.query.count() == 2
+        assert site.db.session.get(site.MedicineKit, kit_id).name == "Дача"
+    assert post(client, f"/kits/rename/{kit_id}", name="Личная").location == target
+    assert "Личная" in client.get(target).text
+    post(client, "/add", kit_id=kit_id, name="A", expiry="2030-01-01")
+    post(client, "/add", kit_id=first, name="B", expiry="2030-01-01")
+    assert post(client, f"/kits/delete/{kit_id}").location == "/"
+    response = post(client, f"/kits/delete/{first}")
+    assert "Нельзя удалить последнюю аптечку" in client.get(response.location).text
+    with site.app.app_context():
+        assert site.MedicineKit.query.one().id == first
+        assert site.Medication.query.one().name == "B"
+        assert site.UserSession.query.one().actions_count == 5
+
+
+def test_foreign_kit(client, site):
+    login(client)
+    kit_id = create_kit(client)
+    other = site.app.test_client()
+    login(other, "bob")
+    page = other.get("/").text
+    assert f'href="/?kit_id={kit_id}"' not in page
+    assert f'<option value="{kit_id}"' not in page
+    assert other.get(f"/?kit_id={kit_id}").location == "/"
+    assert post(other, f"/kits/rename/{kit_id}", name="Чужая").location == "/"
+    assert post(other, "/add", kit_id=kit_id, name="A", expiry="2030-01-01").location == "/"
+    assert post(other, f"/kits/delete/{kit_id}").location == "/"
+    with site.app.app_context():
+        assert site.db.session.get(site.MedicineKit, kit_id).name == "Дача"
+        assert site.Medication.query.count() == 0
+    assert create_kit(other) != kit_id
+
+
+def test_kit_filter_and_stats(client, site):
+    login(client)
+    kit_id = create_kit(client)
+    target = f"/?kit_id={kit_id}"
+    assert post(client, "/add", name="OldMed", expiry="2001-01-01", kit_id=kit_id).location == target
+    post(client, "/add", name="TodayMed", expiry=date.today().isoformat())
+    with site.app.app_context():
+        med = site.Medication.query.filter_by(name="OldMed").one()
+        assert med.kit_id == kit_id
+        assert med.user_id == med.kit.user_id
+        med_id = med.id
+    page = client.get(target).text
+    assert f'<option value="{kit_id}" selected>Дача</option>' in page
+    assert "OldMed" in page and "TodayMed" not in page
+    assert re.findall(r'class="stat-num">(\d+)', page) == ["1", "0", "1"]
+    for path in ("/", "/?kit_id=all"):
+        page = client.get(path).text
+        assert "OldMed" in page and "TodayMed" in page
+        assert ">Дача</span>" in page
+        assert re.findall(r'class="stat-num">(\d+)', page) == ["2", "1", "1"]
+    assert post(client, f"/delete/{med_id}", kit_id=kit_id).location == target
+    assert "OldMed" not in client.get(target).text
+    assert "TodayMed" in client.get("/").text
+
+
+def test_kit_csrf(client):
+    login(client)
+    kit_id = create_kit(client)
+    page = client.get(f"/?kit_id={kit_id}").text
+    for path in ("/kits/add", f"/kits/rename/{kit_id}", f"/kits/delete/{kit_id}"):
+        form = page.split(f'action="{path}"', 1)[1].split("</form>", 1)[0]
+        assert 'name="csrf_token"' in form
+        assert client.post(path, data={"name": "Дом"}).status_code == 400
+
+
+def test_directory_and_reminder_across_kits(client, site):
+    login(client)
+    with site.app.app_context():
+        site.User.query.one().email = "alice@example.org"
+        site.db.session.add(site.Directory(name="TestMed", description="Описание"))
+        site.db.session.commit()
+    kit_id = create_kit(client)
+    assert client.get("/search_meds?q=Test").json == [{"name": "TestMed", "desc": "Описание"}]
+    post(client, "/add", name="TestMed", expiry="2001-01-01")
+    post(client, "/add", name="OtherMed", expiry="2001-01-01", kit_id=kit_id)
+    with patch("smtplib.SMTP") as smtp:
+        assert post(client, "/send_notification").location == "/"
+        raw = smtp.return_value.__enter__.return_value.sendmail.call_args.args[2]
+    body = message_from_string(raw, policy=policy.default).get_body().get_content()
+    assert "Основная" in body and "Дача" in body
+    assert "TestMed" in body and "OtherMed" in body
+
+
+def test_migrate_legacy_medications(site):
+    with site.app.app_context(), site.db.engine.begin() as conn:
+        conn.exec_driver_sql("DROP TABLE medication")
+        conn.exec_driver_sql("DROP TABLE medicine_kit")
+        conn.exec_driver_sql("""
+            CREATE TABLE medication (
+                id INTEGER PRIMARY KEY, name TEXT, description TEXT, expiry_date TEXT,
+                user_id INTEGER NOT NULL REFERENCES user(id)
+            )
+        """)
+        conn.exec_driver_sql("""
+            INSERT INTO user (id, username, password, is_admin)
+            VALUES (1, 'alice', 'unused', 0), (2, 'bob', 'unused', 0), (3, 'eve', 'unused', 0)
+        """)
+        conn.exec_driver_sql("""
+            INSERT INTO medication (name, expiry_date, user_id)
+            VALUES ('A', '2030-01-01', 1), ('B', '2030-01-01', 2)
+        """)
+    site.init_db()
+    with site.app.app_context():
+        assert site.MedicineKit.query.count() == 3
+        for med in site.Medication.query.all():
+            assert med.kit.name == "Основная"
+            assert med.kit.user_id == med.user_id
+        site.MedicineKit.query.filter_by(user_id=1).one().name = "Дом"
+        site.db.session.add(site.Medication(name="C", expiry_date="2030-01-01", user_id=2))
+        site.db.session.commit()
+    site.init_db()
+    with site.app.app_context():
+        assert site.MedicineKit.query.count() == 3
+        meds = {m.name: m.kit for m in site.Medication.query.all()}
+        assert meds["A"].name == "Дом"
+        assert meds["B"] == meds["C"]
+        assert meds["C"].name == "Основная"
