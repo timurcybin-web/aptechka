@@ -11,3 +11,6 @@ instance/
 .venv/
 venv/
 grls*.xlsx
+
+.pytest_cache/
+.ruff_cache/
