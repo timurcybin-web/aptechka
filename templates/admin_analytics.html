@@ -72,7 +72,7 @@
 
     <!-- ===== ФИЛЬТРЫ ===== -->
     {% set bp = '?user_id=' ~ (selected_user_id or '') ~ '&period=' ~ period_days ~ '&age_min=' ~ age_min ~ '&age_max=' ~ age_max %}
-    {% set bg = '?user_id=' ~ (selected_user_id or '') ~ '&period=' ~ period_days ~ '&gender=' ~ selected_gender ~ '&age_min=' ~ age_min ~ '&age_max=' ~ age_max %}
+    {% set bg = '?user_id=' ~ (selected_user_id or '') ~ '&gender=' ~ selected_gender ~ '&age_min=' ~ age_min ~ '&age_max=' ~ age_max %}
 
     <div class="filter-box">
         <div class="d-flex flex-wrap gap-3 align-items-center">

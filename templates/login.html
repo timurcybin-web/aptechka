@@ -8,6 +8,9 @@
     <div class="row justify-content-center">
         <div class="col-md-4">
             <h2>Вход в аптечку</h2>
+            {% for message in get_flashed_messages() %}
+                <div class="alert alert-warning py-2">{{ message }}</div>
+            {% endfor %}
             <form method="POST">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <input type="text" name="username" placeholder="Логин" class="form-control mb-2" required>

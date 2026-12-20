@@ -1,5 +1,8 @@
+from zipfile import BadZipFile
+
 import pandas as pd
-from app import app, db, Directory
+
+from app import Directory, app, db
 
 
 def import_medications(file_path):
@@ -16,7 +19,7 @@ def import_medications(file_path):
         else:
             print("Ошибка: Поддерживаются только форматы .xlsx и .csv")
             return
-    except Exception as e:
+    except (OSError, ValueError, BadZipFile, ImportError) as e:
         print(f"Ошибка при чтении файла: {e}")
         return
 
